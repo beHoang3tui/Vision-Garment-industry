@@ -24,9 +24,9 @@ python main.py
 ```
 
 
-## Thuật toán chính
+## 4. Thuật toán chính
 
-#Phân đoạn ảnh:
+- Phân đoạn ảnh:
 
 HSV Thresholding: Dựa trên không gian màu HSV, xử lý wrap-around.
 Adaptive Thresholding: Ngưỡng thích ứng (mean/Gaussian).
@@ -41,20 +41,20 @@ Opening: Loại bỏ nhiễu nhỏ.
 Closing: Lấp đầy lỗ trong mask.
 
 
-#Xử lý contour:
+- Xử lý contour:
 
 Contour Detection: cv2.findContours để tìm contour lớn nhất.
 Resampling: Nội suy tuyến tính dựa trên chiều dài contour.
 Bounding Box: Tính hình chữ nhật bao quanh.
 
 
-#Căn chỉnh hình học:
+- Căn chỉnh hình học:
 
 ICP: Tối ưu căn chỉnh bằng cách lặp lại tìm điểm gần nhất và tính transformation (SVD).
 cKDTree: Tìm khoảng cách gần nhất giữa các tập hợp điểm.
 
 
-#Đánh giá sai lệch:
+- Đánh giá sai lệch:
 
 Tính khoảng cách Euclidean và các chỉ số thống kê (mean, max, min, std).
 Đánh giá tỷ lệ điểm trong ngưỡng để xác định chất lượng.
