@@ -418,8 +418,52 @@ class FabricQCApp:
         resampled_real = self.resample_contour(contour_real)
         resampled_template = self.resample_contour(contour_template)
         
-        aligned_template = self.icp(resampled_template, resampled_real)
+        # Thử nhiều transformation và chọn alignment tốt nhất
+        best_score = float('inf')
+        best_aligned_template = None
+        best_rotation = 0
+        best_flip_h = False
+        best_flip_v = False
         
+        # Thử các góc xoay (mỗi 30 độ để tăng tốc)
+        rotation_angles = [0, 30, 60, 90, 120, 150, 180, 210, 240, 270, 300, 330]
+        
+        # Thử flip
+        flip_options = [(False, False), (True, False), (False, True), (True, True)]
+        
+        for rotation in rotation_angles:
+            for flip_h, flip_v in flip_options:
+                try:
+                    # Áp dụng transformation
+                    transformed_template = self._apply_transformation(
+                        resampled_template, rotation, flip_h, flip_v
+                    )
+                    
+                    # ICP alignment
+                    aligned_template = self.icp(transformed_template, resampled_real)
+                    
+                    # Tính điểm số
+                    errors = self.compute_error(resampled_real, aligned_template)
+                    score = np.mean(errors) + 0.3 * np.max(errors)  # Mean + weighted max
+                    
+                    if score < best_score:
+                        best_score = score
+                        best_aligned_template = aligned_template
+                        best_rotation = rotation
+                        best_flip_h = flip_h
+                        best_flip_v = flip_v
+                        
+                except:
+                    continue
+        
+        # Fallback nếu không tìm được alignment tốt
+        if best_aligned_template is None:
+            best_aligned_template = self.icp(resampled_template, resampled_real)
+            best_rotation = 0
+            best_flip_h = False
+            best_flip_v = False
+        
+        aligned_template = best_aligned_template
         errors = self.compute_error(resampled_real, aligned_template)
         
         mean_error = np.mean(errors)
@@ -432,14 +476,6 @@ class FabricQCApp:
         accuracy_percentage = (points_within_threshold / total_points) * 100
         
         passed = max_error <= threshold
-        
-        original_template = resampled_template
-        mu_orig = np.mean(original_template, axis=0)
-        mu_aligned = np.mean(aligned_template, axis=0)
-        H = (original_template - mu_orig).T @ (aligned_template - mu_aligned)
-        U, _, Vt = np.linalg.svd(H)
-        R = Vt.T @ U.T
-        alpha = np.degrees(np.arctan2(R[1, 0], R[0, 0]))
         
         return {
             'contour_real': resampled_real,
@@ -455,8 +491,39 @@ class FabricQCApp:
             'threshold': threshold,
             'passed': passed,
             'bbox': bbox,
-            'alpha': alpha
+            'alpha': best_rotation,
+            'flip_horizontal': best_flip_h,
+            'flip_vertical': best_flip_v,
+            'alignment_score': best_score
         }
+
+    def _apply_transformation(self, contour, rotation_angle, flip_horizontal, flip_vertical):
+        """Áp dụng transformation lên contour"""
+        transformed = contour.copy()
+        center = np.mean(transformed, axis=0)
+        
+        # Flip operations
+        if flip_horizontal:
+            transformed[:, 0] = 2 * center[0] - transformed[:, 0]
+        if flip_vertical:
+            transformed[:, 1] = 2 * center[1] - transformed[:, 1]
+            
+        # Update center sau flip
+        center = np.mean(transformed, axis=0)
+        
+        # Rotation
+        if rotation_angle != 0:
+            angle_rad = np.radians(rotation_angle)
+            cos_a = np.cos(angle_rad)
+            sin_a = np.sin(angle_rad)
+            
+            # Xoay quanh center
+            transformed_centered = transformed - center
+            rotation_matrix = np.array([[cos_a, -sin_a], [sin_a, cos_a]])
+            rotated = transformed_centered @ rotation_matrix.T
+            transformed = rotated + center
+        
+        return transformed
     
     def display_results(self, result):
         self.results_text.delete(1.0, tk.END)
@@ -552,29 +619,273 @@ class FabricQCApp:
             img = Image.open(image_path)
         return cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
     
+    
     def extract_contour(self, img, px2mm):
         lower_color = np.array([self.lower_h.get(), self.lower_s.get(), self.lower_v.get()])
         upper_color = np.array([self.upper_h.get(), self.upper_s.get(), self.upper_v.get()])
         
-        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-        mask = cv2.inRange(hsv, lower_color, upper_color)
+        # Kiểm tra độ bão hòa màu để xác định có phải ảnh xám thật sự không
+        is_truly_grayscale = self._is_truly_grayscale(img)
         
-        kernel = np.ones((5, 5), np.uint8)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+        masks = []
         
-        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        # Phương pháp 1: HSV thresholding (cho ảnh màu)
+        if not is_truly_grayscale:
+            try:
+                hsv_mask = self._get_hsv_mask(img, lower_color, upper_color)
+                if hsv_mask is not None:
+                    masks.append(hsv_mask)
+            except:
+                pass
+        
+        # Phương pháp 2: Adaptive thresholding (cho mọi loại ảnh)
+        try:
+            adaptive_mask = self._get_adaptive_mask(img)
+            if adaptive_mask is not None:
+                masks.append(adaptive_mask)
+        except:
+            pass
+        
+        # Phương pháp 3: Otsu thresholding
+        try:
+            otsu_mask = self._get_otsu_mask(img)
+            if otsu_mask is not None:
+                masks.append(otsu_mask)
+        except:
+            pass
+        
+        # Phương pháp 4: Edge-based segmentation
+        try:
+            edge_mask = self._get_edge_mask(img)
+            if edge_mask is not None:
+                masks.append(edge_mask)
+        except:
+            pass
+        
+        # Phương pháp 5: Color difference (cho vật màu hồng trên nền trắng)
+        if not is_truly_grayscale:
+            try:
+                color_diff_mask = self._get_color_difference_mask(img)
+                if color_diff_mask is not None:
+                    masks.append(color_diff_mask)
+            except:
+                pass
+        
+        # Tìm mask tốt nhất
+        best_mask = self._select_best_mask(masks)
+        
+        if best_mask is None:
+            raise ValueError("Không thể tạo mask phù hợp từ ảnh")
+        
+        # Làm sạch mask
+        cleaned_mask = self._clean_mask(best_mask)
+        
+        # Tìm contours
+        contours, _ = cv2.findContours(cleaned_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         
         if not contours:
-            raise ValueError("Không tìm thấy contour nào cho khoảng màu được chỉ định")
+            raise ValueError("Không tìm thấy contour nào trong ảnh")
         
+        # Lấy contour lớn nhất
         cnt = max(contours, key=cv2.contourArea)
         bbox = cv2.boundingRect(cnt)
         cnt_pixel = cnt.squeeze()
         cnt_mm = cnt_pixel * px2mm
         
         return cnt_mm, bbox
-    
+
+    def _is_truly_grayscale(self, img):
+        """Kiểm tra xem ảnh có thực sự là ảnh xám không dựa trên độ bão hòa màu"""
+        if len(img.shape) == 2:
+            return True
+        
+        # Chuyển sang HSV và kiểm tra độ bão hòa
+        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+        saturation = hsv[:, :, 1]
+        
+        # Nếu độ bão hòa trung bình thấp, coi như ảnh xám
+        mean_saturation = np.mean(saturation)
+        return mean_saturation < 30
+
+    def _get_hsv_mask(self, img, lower_color, upper_color):
+        """Tạo mask bằng HSV thresholding"""
+        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+        
+        # Xử lý đặc biệt cho màu hồng (có thể wrap around trong Hue)
+        h_lower, s_lower, v_lower = lower_color
+        h_upper, s_upper, v_upper = upper_color
+        
+        if h_lower > h_upper:  # Trường hợp wrap around (ví dụ: màu đỏ/hồng)
+            mask1 = cv2.inRange(hsv, np.array([0, s_lower, v_lower]), np.array([h_upper, s_upper, v_upper]))
+            mask2 = cv2.inRange(hsv, np.array([h_lower, s_lower, v_lower]), np.array([179, s_upper, v_upper]))
+            mask = cv2.bitwise_or(mask1, mask2)
+        else:
+            mask = cv2.inRange(hsv, lower_color, upper_color)
+        
+        return mask if np.sum(mask) > 0 else None
+
+    def _get_adaptive_mask(self, img):
+        """Tạo mask bằng adaptive thresholding"""
+        if len(img.shape) == 3:
+            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        else:
+            gray = img
+        
+        # Adaptive threshold với nhiều tham số khác nhau
+        mask1 = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY, 11, 2)
+        mask2 = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 11, 2)
+        
+        # Đảo ngược nếu cần (vật sáng trên nền tối)
+        if np.mean(gray) > 127:
+            mask1 = cv2.bitwise_not(mask1)
+            mask2 = cv2.bitwise_not(mask2)
+        
+        # Chọn mask tốt hơn
+        contours1, _ = cv2.findContours(mask1, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        contours2, _ = cv2.findContours(mask2, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        
+        if len(contours1) > 0 and len(contours2) > 0:
+            area1 = max([cv2.contourArea(c) for c in contours1])
+            area2 = max([cv2.contourArea(c) for c in contours2])
+            return mask1 if area1 > area2 else mask2
+        elif len(contours1) > 0:
+            return mask1
+        elif len(contours2) > 0:
+            return mask2
+        
+        return None
+
+    def _get_otsu_mask(self, img):
+        """Tạo mask bằng Otsu thresholding"""
+        if len(img.shape) == 3:
+            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        else:
+            gray = img
+        
+        # Áp dụng Gaussian blur trước Otsu
+        blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+        
+        _, mask = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        
+        # Đảo ngược nếu cần
+        if np.mean(gray) > 127:
+            mask = cv2.bitwise_not(mask)
+        
+        return mask if np.sum(mask) > 0 else None
+
+    def _get_edge_mask(self, img):
+        """Tạo mask dựa trên edge detection"""
+        if len(img.shape) == 3:
+            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        else:
+            gray = img
+        
+        # Edge detection
+        edges = cv2.Canny(gray, 50, 150)
+        
+        # Dilate để nối các edge
+        kernel = np.ones((3, 3), np.uint8)
+        dilated = cv2.dilate(edges, kernel, iterations=2)
+        
+        # Fill holes
+        contours, _ = cv2.findContours(dilated, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        mask = np.zeros_like(gray)
+        
+        for contour in contours:
+            if cv2.contourArea(contour) > 500:  # Lọc contour nhỏ
+                cv2.fillPoly(mask, [contour], 255)
+        
+        return mask if np.sum(mask) > 0 else None
+
+    def _get_color_difference_mask(self, img):
+        """Tạo mask dựa trên sự khác biệt màu sắc (đặc biệt tốt cho vật màu hồng trên nền trắng)"""
+        if len(img.shape) != 3:
+            return None
+        
+        # Chuyển sang Lab color space (tốt hơn cho việc đo khoảng cách màu)
+        lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB)
+        
+        # Ước tính màu nền (thường là các góc ảnh)
+        h, w = img.shape[:2]
+        corners = [
+            lab[0:20, 0:20],           # Top-left
+            lab[0:20, w-20:w],         # Top-right  
+            lab[h-20:h, 0:20],         # Bottom-left
+            lab[h-20:h, w-20:w]        # Bottom-right
+        ]
+        
+        background_colors = []
+        for corner in corners:
+            mean_color = np.mean(corner.reshape(-1, 3), axis=0)
+            background_colors.append(mean_color)
+        
+        # Chọn màu nền phổ biến nhất
+        background_color = np.median(background_colors, axis=0)
+        
+        # Tính khoảng cách Euclidean từ mỗi pixel đến màu nền
+        diff = np.linalg.norm(lab - background_color, axis=2)
+        
+        # Tạo mask dựa trên threshold adaptive
+        threshold = np.mean(diff) + np.std(diff) * 0.5
+        mask = (diff > threshold).astype(np.uint8) * 255
+        
+        return mask if np.sum(mask) > 0 else None
+
+    def _select_best_mask(self, masks):
+        """Chọn mask tốt nhất dựa trên các tiêu chí"""
+        if not masks:
+            return None
+        
+        best_mask = None
+        best_score = 0
+        
+        for mask in masks:
+            score = self._evaluate_mask(mask)
+            if score > best_score:
+                best_score = score
+                best_mask = mask
+        
+        return best_mask
+
+    def _evaluate_mask(self, mask):
+        """Đánh giá chất lượng mask"""
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        
+        if not contours:
+            return 0
+        
+        # Tìm contour lớn nhất
+        largest_contour = max(contours, key=cv2.contourArea)
+        area = cv2.contourArea(largest_contour)
+        
+        # Tính tỷ lệ diện tích contour chính so với tổng diện tích mask
+        total_area = np.sum(mask > 0)
+        area_ratio = area / total_area if total_area > 0 else 0
+        
+        # Tính độ đơn giản (ít contour = tốt hơn)
+        simplicity_score = 1.0 / (len(contours) + 1)
+        
+        # Tính điểm tổng hợp
+        score = area * area_ratio * simplicity_score
+        
+        return score
+
+    def _clean_mask(self, mask):
+        """Làm sạch mask bằng morphological operations"""
+        # Kernel cho morphological operations
+        kernel_small = np.ones((3, 3), np.uint8)
+        kernel_medium = np.ones((5, 5), np.uint8)
+        
+        # Loại bỏ noise nhỏ
+        cleaned = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel_small)
+        
+        # Lấp đầy holes
+        cleaned = cv2.morphologyEx(cleaned, cv2.MORPH_CLOSE, kernel_medium)
+        
+        # Làm mượt edges
+        cleaned = cv2.morphologyEx(cleaned, cv2.MORPH_OPEN, kernel_small)
+        
+        return cleaned
     def load_svg_contour(self, svg_file):
         paths, _ = svgpathtools.svg2paths(svg_file)
         pts = []
